@@ -1,0 +1,123 @@
+name: Build kernel
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/build.yml
+      - configs/**
+      - kernel_build/**
+  pull_request:
+    paths:
+      - .github/workflows/build.yml
+      - configs/**
+      - kernel_build/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      TAG: u7-safe
+      EXTRA_PATCHES: "1"
+      FEATURES_FILE: >-
+        kernel_build/features/01-net-capture.config
+        kernel_build/features/02-instrumentation.config
+        kernel_build/features/03-usb-storage-container.config
+        kernel_build/features/04-wireless-bt-can.config
+      LOCALVERSION: "-android12-9-o-g9861bc7feeca"
+      KBUILD_BUILD_USER: build-user
+      KBUILD_BUILD_HOST: build-host
+      KBUILD_BUILD_TIMESTAMP: "Fri Feb 20 10:00:00 UTC 2026"
+      COPY_VMLINUX: "0"
+      CCACHE_MAXSIZE: "2G"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cmake cpio curl flex git \
+            libdw-dev libelf-dev libssl-dev python3 tar xz-utils zlib1g-dev
+
+      - name: Build pahole 1.31
+        run: |
+          DWARVES="$RUNNER_TEMP/dwarves"
+          git clone --depth 1 --branch v1.31 --recurse-submodules \
+            https://github.com/acmel/dwarves.git "$DWARVES"
+          cmake -S "$DWARVES" -B "$DWARVES/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGIT_SUBMODULE=OFF
+          cmake --build "$DWARVES/build" --target pahole -j"$(nproc)"
+          mkdir -p kernel_build/pahole-1.31/lib
+          cp "$DWARVES/build/pahole" kernel_build/pahole-1.31/pahole
+          cp -a "$DWARVES/build"/libdwarves*.so* kernel_build/pahole-1.31/lib/
+          kernel_build/pahole-wrapper.sh --version
+
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: kernel_build/ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('kernel_build/build.sh', 'kernel_build/prepare.sh', 'kernel_build/sync.sh', 'kernel_build/SYNCED.lock', 'kernel_build/features/*.config', 'kernel_build/patches/*.patch', 'configs/baseline.config') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+
+      - name: Sync pinned sources
+        run: |
+          ./kernel_build/sync.sh
+          rm -rf kernel_build/cache
+          df -h /
+
+      - name: Prepare kernel tree
+        run: ./kernel_build/prepare.sh
+
+      - name: Build kernel Image
+        run: ./kernel_build/build.sh
+
+      - name: Verify outputs
+        run: |
+          ART="kernel_build/artifacts/$TAG"
+          test -s "$ART/Image"
+          grep -qx 'CONFIG_DEBUG_INFO_BTF=y' "$ART/config"
+          grep -qx 'CONFIG_KSU_SUSFS=y' "$ART/config"
+          readelf -S kernel_build/work/kernel_platform/common/out/vmlinux | grep '\.BTF' >/dev/null
+          (cd "$ART" && sha256sum -c SHA256SUMS)
+          cat "$ART/linux_banner.txt"
+          df -h /
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-${{ env.TAG }}-${{ github.run_number }}
+          path: kernel_build/artifacts/u7-safe
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs-${{ github.run_number }}
+          path: |
+            kernel_build/logs
+            kernel_build/artifacts/u7-safe/build.log
+          retention-days: 7
+          if-no-files-found: ignore

@@ -1,0 +1,15 @@
+artifacts/
+bin/
+cache/
+ccache/
+deps/
+# Large/generated build workspace contents — scripts, pins and notes are tracked.
+*.log
+logs/
+out/
+pahole-1.31/
+*.pyc
+__pycache__/
+src/
+sysroot/
+work/
